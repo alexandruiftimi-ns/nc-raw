@@ -1,0 +1,27 @@
+# nc-raw
+
+The RAW helper that ships with North Cull, a photo culling app for Windows. North Cull starts it as a separate program and reads what it prints, so you can replace `nc-raw.exe` in the app's folder with your own build.
+
+It is built on [rawler](https://github.com/dnglab/dnglab) and only ever opens files for reading.
+
+## Use
+
+```
+nc-raw <file>                 the whole photo
+nc-raw <file> <x>,<y>,<w>,<h> that part first, then the whole photo
+nc-raw --wb                   file names on stdin, one per line; answers "<kelvin> <tint>" or "-" for each
+```
+
+The picture comes out on stdout as `NCRW`, width and height (little-endian u32), then RGB, 8 bits a channel, in sensor orientation. The top of `src/main.rs` describes the part format. Errors go to stderr with exit code 1.
+
+`--wb` gives the white balance as shot in the numbers Lightroom shows. Checked on 200 photos from one Sony A7 III: temperature within about 1 %, tint within 1. Other cameras are not checked.
+
+## Build
+
+```
+cargo build --release
+```
+
+## License
+
+LGPL 2.1 or later, see `LICENSE`. rawler is LGPL 2.1.
