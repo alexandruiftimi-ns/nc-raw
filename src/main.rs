@@ -6,6 +6,10 @@
 //! `nc-raw <file> <x>,<y>,<w>,<h>` sends a part of the picture first: `NCRP`, the whole width and height, then x, y, w and h
 //! of the part (all zero if this file can't be done in parts) as u32, the brightness of the whole picture (0 to 1) as
 //! f32, the part's RGB8, and after that the whole picture as above.
+//! `nc-raw --rgb16 <file>`: the same picture at 16 bits a channel, `NCR6`, width, height, then RGB16 little-endian.
+//! `nc-raw --base <file> <long side>`: the picture for editing, as Lightroom starts from it: linear light in the camera's own
+//! colour, demosaiced, not yet white-balanced, made `long side` pixels long (0: full size). `NCRB`, the length of a JSON
+//! header as u32, the header ({ w, h, colour }), then RGB as f32 little-endian.
 //! `nc-raw --wb` reads file names from stdin, one a line, and answers each with the camera's white balance as `<kelvin> <tint>`,
 //! or `-` if it can't be told.
 //! Errors go to stderr with exit code 1. The file is only opened for reading.
@@ -18,6 +22,7 @@ use rawler::{RawImage, RawImageData};
 use rayon::prelude::*;
 use std::io::Write;
 mod wb;
+mod lens;
 
 /// The sRGB curve as a table: linear light in 65,536 steps to 8 bits.
 fn curve() -> Vec<u8> {
@@ -105,9 +110,60 @@ fn run(path: &str, at: Option<[u32; 4]>) -> Result<(), String> {
     out.write_all(b"NCRW").and_then(|_| put(&mut out, &[w, h])).and_then(|_| out.write_all(&rgb)).and_then(|_| out.flush()).map_err(bad)
 }
 
+/// Develop to 16-bit sRGB, for TIFFs that keep every step of the light.
+fn run16(path: &str) -> Result<(), String> {
+    let raw = rawler::decode_file(path).map_err(|e| format!("decode: {e}"))?;
+    let img = RawDevelop::new_with(&STEPS).develop_intermediate(&raw).map_err(|e| format!("develop: {e}"))?; drop(raw);
+    let (w, h) = (img.dim().w as u32, img.dim().h as u32);
+    let enc = |v: f32| -> u16 { let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }; let s = if v <= 0.00304 { v * 12.92 } else { v.powf(1.0 / 2.4) * 1.055 - 0.055 }; (s * 65535.0).round().clamp(0.0, 65535.0) as u16 };
+    let mut px = vec![0u8; w as usize * h as usize * 6];
+    match &img {
+        Intermediate::ThreeColor(p) => px.par_chunks_mut(6 * 4096).zip(p.data.par_chunks(4096)).for_each(|(out, src)| { for (o, p) in out.chunks_exact_mut(6).zip(src) { for k in 0..3 { o[2 * k..2 * k + 2].copy_from_slice(&enc(p[k]).to_le_bytes()); } } }),
+        Intermediate::Monochrome(p) => px.par_chunks_mut(6 * 4096).zip(p.data.par_chunks(4096)).for_each(|(out, src)| { for (o, p) in out.chunks_exact_mut(6).zip(src) { let b = enc(*p).to_le_bytes(); for k in 0..3 { o[2 * k..2 * k + 2].copy_from_slice(&b); } } }),
+        Intermediate::FourColor(_) => return Err("develop: no image".into()),
+    }
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+    out.write_all(b"NCR6").and_then(|_| out.write_all(&w.to_le_bytes())).and_then(|_| out.write_all(&h.to_le_bytes())).and_then(|_| out.write_all(&px)).and_then(|_| out.flush()).map_err(|e| format!("write: {e}"))
+}
+
+/// Black taken off and white brought to 1, as `Rescale` does, but what noise puts under black is kept: cut off at 0, the dark parts
+/// of a photo end up too bright and coloured once they are averaged and lifted.
+fn signed(raw: &mut RawImage) -> bool {
+    if raw.cpp != 1 || !matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_)) { return false; }
+    let (b, w, width) = (raw.blacklevel.as_bayer_array(), raw.whitelevel.as_bayer_array(), raw.width);
+    let mut px = raw.data.as_f32().into_owned();
+    px.par_chunks_mut(width).enumerate().for_each(|(y, r)| for (x, p) in r.iter_mut().enumerate() { let k = (y & 1) * 2 + (x & 1); *p = (*p - b[k]) / (w[k] - b[k]).max(1.0); });
+    raw.data = RawImageData::Float(px); true
+}
+
+/// The picture for editing (see the top of this file).
+fn run_base(path: &str, long: usize) -> Result<(), String> {
+    let file = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
+    let raw = rawler::decode(&rawler::rawsource::RawSource::new_from_shared_vec(std::sync::Arc::new(file.clone())).with_path(path), &Default::default()).map_err(|e| format!("decode: {e}"))?;
+    let colour = wb::colour(&raw, &file); let lens = lens::read(&file); drop(file);
+    let mut raw = raw; let signed = signed(&mut raw);
+    let img = RawDevelop::new_with(if signed { &[Demosaic, FujiRotate, CropActiveArea, CropDefault] } else { &[Rescale, Demosaic, FujiRotate, CropActiveArea, CropDefault] }).develop_intermediate(&raw).map_err(|e| format!("develop: {e}"))?; drop(raw);
+    let (w, h) = (img.dim().w, img.dim().h);
+    let px: Vec<[f32; 3]> = match img { Intermediate::ThreeColor(p) => p.data, Intermediate::Monochrome(p) => p.data.into_iter().map(|v| [v; 3]).collect(), Intermediate::FourColor(_) => return Err("develop: four colours".into()) };
+    // Made small by averaging whole areas: every sensor pixel counts once, so noise and fine detail fall as they should.
+    let k = if long == 0 { 1.0 } else { (w.max(h) as f64 / long as f64).max(1.0) };
+    let (ow, oh) = (((w as f64 / k).round() as usize).max(1), ((h as f64 / k).round() as usize).max(1));
+    let small: Vec<f32> = if ow == w && oh == h { px.iter().flatten().copied().collect() } else {
+        (0..oh).into_par_iter().flat_map_iter(|y| { let (y0, y1) = ((y as f64 * k) as usize, (((y + 1) as f64 * k) as usize).clamp((y as f64 * k) as usize + 1, h)); let px = &px;
+            (0..ow).flat_map(move |x| { let (x0, x1) = ((x as f64 * k) as usize, (((x + 1) as f64 * k) as usize).clamp((x as f64 * k) as usize + 1, w)); let mut s = [0f64; 3];
+                for yy in y0..y1 { for p in &px[yy * w + x0..yy * w + x1] { for c in 0..3 { s[c] += p[c] as f64; } } } let n = ((y1 - y0) * (x1 - x0)) as f64; s.map(|v| (v / n) as f32) }).collect::<Vec<_>>() }).collect()
+    };
+    let head = serde_json::json!({ "w": ow, "h": oh, "full": w.max(h), "colour": colour, "lens": lens }).to_string();
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+    let mut bytes = Vec::with_capacity(small.len() * 4); for v in &small { bytes.extend_from_slice(&v.to_le_bytes()); }
+    out.write_all(b"NCRB").and_then(|_| out.write_all(&(head.len() as u32).to_le_bytes())).and_then(|_| out.write_all(head.as_bytes())).and_then(|_| out.write_all(&bytes)).and_then(|_| out.flush()).map_err(|e| format!("write: {e}"))
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(path) = args.next() else { eprintln!("usage: nc-raw <file> [x,y,w,h]"); std::process::exit(2) };
+    if path == "--base" { let (Some(f), long) = (args.next(), args.next().and_then(|v| v.parse().ok()).unwrap_or(0)) else { std::process::exit(2) }; if let Err(e) = run_base(&f, long) { eprintln!("{e}"); std::process::exit(1); } return; }
+    if path == "--rgb16" { let Some(f) = args.next() else { std::process::exit(2) }; if let Err(e) = run16(&f) { eprintln!("{e}"); std::process::exit(1); } return; }
     if path == "--wb" {
         std::panic::set_hook(Box::new(|_| {}));
         let files: Vec<String> = std::io::stdin().lines().map_while(Result::ok).collect();

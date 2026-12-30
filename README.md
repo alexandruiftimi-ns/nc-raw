@@ -1,6 +1,6 @@
 # nc-raw
 
-The RAW helper that ships with North Cull, a photo culling app for Windows. North Cull starts it as a separate program and reads what it prints, so you can replace `nc-raw.exe` in the app's folder with your own build.
+The RAW helper that ships with North Cull, a photo culling app for Windows and Mac. North Cull starts it as a separate program and reads what it prints, so you can replace `nc-raw` (`nc-raw.exe` on Windows) in the app's folder with your own build.
 
 It is built on [rawler](https://github.com/dnglab/dnglab) and only ever opens files for reading.
 
@@ -9,6 +9,8 @@ It is built on [rawler](https://github.com/dnglab/dnglab) and only ever opens fi
 ```
 nc-raw <file>                 the whole photo
 nc-raw <file> <x>,<y>,<w>,<h> that part first, then the whole photo
+nc-raw --rgb16 <file>         the whole photo, 16 bits a channel
+nc-raw --base <file> <side>   linear light in the camera's own colour, for editing (0: full size)
 nc-raw --wb                   file names on stdin, one per line; answers "<kelvin> <tint>" or "-" for each
 ```
 

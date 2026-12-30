@@ -92,6 +92,20 @@ fn sony_day(b: &[u8]) -> Option<(f64, f64)> {
     let (r, g, bl) = (u16at(&plain, at)? as f64, u16at(&plain, at + 2)? as f64, u16at(&plain, at + 4)? as f64);
     ((400.0..8000.0).contains(&r) && (400.0..4000.0).contains(&g) && (400.0..8000.0).contains(&bl)).then_some((r / g, bl / g))
 }
+/// What the app needs to turn this camera's colour into Lightroom's: the colour matrices (XYZ to camera, tungsten and
+/// daylight), the camera's white as shot (a neutral in camera colour, with Sony's lens daylight taken out as Lightroom does),
+/// and that white as kelvin and tint.
+pub fn colour(raw: &RawImage, file: &[u8]) -> serde_json::Value {
+    let (day, warm) = (matrix(raw, Illuminant::D65), matrix(raw, Illuminant::A));
+    let lens = if file.starts_with(b"II*\0") { sony_day(file) } else { None };
+    let mut w = raw.wb_coeffs;
+    if let (Some(d), Some(a), Some((r, b))) = (day, warm.or(day), lens) {
+        let m = for_light(&a, &d, SONY_DAY); let (x, y) = SONY_DAY; let p = [x / y, 1.0, (1.0 - x - y) / y];
+        let n = m.map(|row| row[0] * p[0] + row[1] * p[1] + row[2] * p[2]); w[0] *= (n[1] / n[0] / r) as f32; w[2] *= (n[1] / n[2] / b) as f32;
+    }
+    let shot = as_shot(raw, lens);
+    serde_json::json!({ "day": day, "warm": warm, "neutral": [1.0 / w[0] as f64, 1.0 / w[1] as f64, 1.0 / w[2] as f64], "shot": shot.map(|s| [s.0, s.1]) })
+}
 /// Reads only the file's own data, not the picture.
 pub fn read(path: &str) -> Option<(f64, f64)> {
     let path = std::path::Path::new(path);
