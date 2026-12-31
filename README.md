@@ -16,6 +16,8 @@ nc-raw --wb                   file names on stdin, one per line; answers "<kelvi
 
 The picture comes out on stdout as `NCRW`, width and height (little-endian u32), then RGB, 8 bits a channel, in sensor orientation. The top of `src/main.rs` describes the part format. Errors go to stderr with exit code 1.
 
+It takes 8 GB of memory at most, and 3 GB in one piece, so a damaged file that claims an impossible size ends the program instead of filling the computer (`src/cap.rs`). A 150-megapixel RAW needs about 5.2 GB.
+
 `--wb` gives the white balance as shot in the numbers Lightroom shows. Checked on 200 photos from one Sony A7 III: temperature within about 1 %, tint within 1. Other cameras are not checked.
 
 ## Build

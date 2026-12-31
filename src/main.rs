@@ -21,7 +21,10 @@ use rawler::rawimage::RawPhotometricInterpretation;
 use rawler::{RawImage, RawImageData};
 use rayon::prelude::*;
 use std::io::Write;
+mod cap;
 mod wb;
+#[global_allocator]
+static MEMORY: cap::Capped = cap::Capped;
 mod lens;
 
 /// The sRGB curve as a table: linear light in 65,536 steps to 8 bits.
