@@ -139,6 +139,24 @@ fn signed(raw: &mut RawImage) -> bool {
     raw.data = RawImageData::Float(px); true
 }
 
+/// Light the sensor was too full to measure, put back. In a blown sky green is full first, so red and blue alone go on telling how
+/// bright it is: made darker, such a sky came out purple. A full channel gets what the channels that still measure say (after the
+/// white balance, `neutral`), never less than it has; where all are full it is white, as bright as the channel that holds most.
+/// Anything with no full channel stays exactly as it is.
+fn whole_light(px: &mut [[f32; 3]], neutral: [f32; 3]) {
+    const FROM: f32 = 0.90; const FULL: f32 = 0.985;
+    let n = neutral.map(|v| v.max(1e-3));
+    px.par_iter_mut().for_each(|p| {
+        if p.iter().all(|v| *v <= FROM) { return; }
+        let s = p.map(|v| { let t = ((v - FROM) / (FULL - FROM)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) });
+        let x: [f32; 3] = std::array::from_fn(|k| p[k] / n[k]); let top = x[0].max(x[1]).max(x[2]);
+        for k in 0..3 {
+            let (mut sum, mut all) = (top * 1e-3, 1e-3); for j in 0..3 { if j != k { sum += (1.0 - s[j]) * x[j]; all += 1.0 - s[j]; } }
+            p[k] = (x[k] + s[k] * (sum / all - x[k]).max(0.0)) * n[k];
+        }
+    });
+}
+
 /// The picture for editing (see the top of this file).
 fn run_base(path: &str, long: usize) -> Result<(), String> {
     let file = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
@@ -147,7 +165,8 @@ fn run_base(path: &str, long: usize) -> Result<(), String> {
     let mut raw = raw; let signed = signed(&mut raw);
     let img = RawDevelop::new_with(if signed { &[Demosaic, FujiRotate, CropActiveArea, CropDefault] } else { &[Rescale, Demosaic, FujiRotate, CropActiveArea, CropDefault] }).develop_intermediate(&raw).map_err(|e| format!("develop: {e}"))?; drop(raw);
     let (w, h) = (img.dim().w, img.dim().h);
-    let px: Vec<[f32; 3]> = match img { Intermediate::ThreeColor(p) => p.data, Intermediate::Monochrome(p) => p.data.into_iter().map(|v| [v; 3]).collect(), Intermediate::FourColor(_) => return Err("develop: four colours".into()) };
+    let mut px: Vec<[f32; 3]> = match img { Intermediate::ThreeColor(p) => p.data, Intermediate::Monochrome(p) => p.data.into_iter().map(|v| [v; 3]).collect(), Intermediate::FourColor(_) => return Err("develop: four colours".into()) };
+    if let Some(n) = colour["neutral"].as_array().filter(|n| n.len() == 3) { let n: [f32; 3] = std::array::from_fn(|k| n[k].as_f64().unwrap_or(1.0) as f32); if n.iter().all(|v| v.is_finite() && *v > 0.0) { whole_light(&mut px, n); } }
     // Made small by averaging whole areas: every sensor pixel counts once, so noise and fine detail fall as they should.
     let k = if long == 0 { 1.0 } else { (w.max(h) as f64 / long as f64).max(1.0) };
     let (ow, oh) = (((w as f64 / k).round() as usize).max(1), ((h as f64 / k).round() as usize).max(1));
@@ -177,4 +196,24 @@ fn main() {
     }
     let at = args.next().and_then(|a| <[u32; 4]>::try_from(a.split(',').filter_map(|v| v.parse().ok()).collect::<Vec<u32>>()).ok()).filter(|a| a[2] > 0 && a[3] > 0);
     if let Err(e) = run(&path, at) { eprintln!("{e}"); std::process::exit(1); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const N: [f32; 3] = [0.45, 1.0, 0.6];
+    /// What the sensor makes of light `l` (after the white balance), then `whole_light`, and back to light.
+    fn seen(l: [f32; 3]) -> [f32; 3] { let mut p = [[0, 1, 2].map(|k| (l[k] * N[k]).min(1.0))]; whole_light(&mut p, N); std::array::from_fn(|k| p[0][k] / N[k]) }
+    #[test]
+    fn a_blown_sky_is_white_not_purple() {
+        let mut last = 0.0;
+        for i in 0..400 { let l = i as f32 * 0.01; let o = seen([l; 3]); let (hi, lo) = (o[0].max(o[1]).max(o[2]), o[0].min(o[1]).min(o[2])); assert!(hi - lo <= 0.03 * hi, "light {l}: {o:?}"); assert!(hi >= last - 1e-4, "darker at {l}"); last = hi; }
+    }
+    #[test]
+    fn what_was_measured_stays() {
+        for l in [[0.5, 0.4, 0.3], [1.8, 0.2, 0.1], [0.1, 0.3, 1.4], [0.9, 0.85, 1.3]] { assert_eq!(seen(l).map(|v| (v * 1e4).round()), l.map(|v| (v * 1e4).round())); }
+        // A strong coloured light with one full channel keeps its colour, and the full one never falls.
+        let o = seen([3.0, 0.3, 0.2]); assert!(o[0] >= 2.2 && o[1] < 0.31 && o[2] < 0.21, "{o:?}");
+        let o = seen([0.3, 0.4, 2.5]); assert!(o[2] >= 1.66 && o[0] < 0.31, "{o:?}");
+    }
 }
